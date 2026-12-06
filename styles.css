@@ -42,3 +42,9 @@
   font-variant-numeric: tabular-nums;
   margin-left: 2px;
 }
+
+/* Plan name is context, not a value: muted, set apart from the first ring. */
+.claude-usage-plan {
+  color: var(--text-muted);
+  margin-right: 8px;
+}

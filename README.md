@@ -2,19 +2,21 @@
 
 > **Disclaimer:** This plugin is an independent community project and is not affiliated with, endorsed by or supported by Anthropic. It uses an undocumented endpoint of the Claude OAuth API that may change or stop working at any time without notice.
 
-Obsidian plugin that shows your Claude subscription usage in the status bar: the 5-hour window, the weekly window and, if present, the weekly window for top-tier models.
+Obsidian plugin that shows your Claude plan and subscription usage in the status bar. Which windows appear depends on your plan: the 5-hour window, the weekly window and model-specific weekly windows are shown only if the API reports them for your account (Ultra, for example, has no 5-hour window).
 
-The plugin reads the OAuth token from the Claude Code credentials file (or the login keychain on macOS) and uses it to query the usage endpoint. It never writes the token and never refreshes it itself.
+The plugin reads the OAuth token from the Claude Code credentials file (or the login keychain on macOS) and uses it to query the usage endpoint and, every 6 hours, the profile endpoint for the plan name. It never writes the token and never refreshes it itself.
 
 ## Display
 
-One 14px ring per window, followed by the percentage and the time left until reset (`47m`, `4h52m`, `4d7h`).
+The plan name (e.g. `Pro`, `Max`, `Ultra`) comes first, read from your Claude profile and refreshed every 6 hours. Then one 14px ring per active window, followed by the percentage and the time left until reset (`47m`, `4h52m`, `4d7h`).
 
 - Below the warning threshold: neutral ring
 - At or above the warning threshold (default 75 %): ring in `--text-warning`
 - At or above the critical threshold (default 90 %): ring in `--text-error` plus a ⚠ glyph, so the state does not depend on colour alone
 
-Hovering the status bar item shows all windows with their reset time and the timestamp of the last fetch. Clicking it shows the same values as a notice.
+Model-specific weekly windows that the API marks as not active are left out of the status bar.
+
+Hovering the status bar item shows the plan and all windows, including inactive ones, with their reset time and the timestamp of the last fetch. Clicking it shows the same values as a notice.
 
 ## Requirements
 
@@ -40,6 +42,7 @@ Via BRAT: add `eightk1ll/obsidian-claude-usage` as a beta plugin.
 | Poll interval | 15 minutes | Time between two API requests |
 | Warning threshold | 75 % | Ring switches to warning colour |
 | Critical threshold | 90 % | Ring switches to error colour plus glyph |
+| Show plan | on | Plan name in front of the rings |
 | Show time until reset | on | Countdown next to the percentage |
 
 The command `Refresh usage now` in the command palette triggers a manual fetch.
@@ -64,12 +67,12 @@ Obsidian's automated review flags three behaviours. All of them are needed for t
 
 - The token is read from the local credentials file or the macOS login keychain only. It is sent exclusively to `api.anthropic.com` as a bearer header.
 - No telemetry, no third-party services, no data stored outside `data.json` in the plugin folder.
-- Network access is limited to the usage endpoint listed below.
+- Network access is limited to the two endpoints listed below.
 
 ## Technical notes
 
 - The usage endpoint is not part of Anthropic's public API. Expect breakage after upstream changes; the plugin fails closed (shows `Claude ?`, backs off) instead of retrying aggressively.
-- Endpoint: `https://api.anthropic.com/api/oauth/usage` with header `anthropic-beta: oauth-2025-04-20`
+- Endpoints: `https://api.anthropic.com/api/oauth/usage` and `https://api.anthropic.com/api/oauth/profile`, both with header `anthropic-beta: oauth-2025-04-20`. From the profile response only `organization.plan_display_label` is used; nothing is stored.
 - Requests go through `requestUrl` from the Obsidian API
 - No build step: `main.js` runs as is, no dependencies beyond the Obsidian API
 

@@ -7,10 +7,16 @@ const path = require('path');
 const { execFileSync } = require('child_process');
 
 const USAGE_ENDPOINT = 'https://api.anthropic.com/api/oauth/usage';
+const PROFILE_ENDPOINT = 'https://api.anthropic.com/api/oauth/profile';
 const OAUTH_BETA_HEADER = 'oauth-2025-04-20';
 
 // Safety margin so a token does not expire while a request is in flight.
 const EXPIRY_SKEW_MS = 60 * 1000;
+
+// The plan changes rarely, so the profile is fetched far less often than usage.
+// The credentials file is no help here: its subscriptionType keeps the value from
+// the last /login and still says "max" after an upgrade to Ultra.
+const PROFILE_REFRESH_MS = 6 * 60 * 60 * 1000;
 
 // Backoff steps in minutes. An error that does not resolve on its own
 // (expired token, 429) must not turn into a constant drumbeat against the API.
@@ -22,6 +28,7 @@ const DEFAULT_SETTINGS = {
   warnThreshold: 75,
   critThreshold: 90,
   showReset: true,
+  showPlan: true,
 };
 
 // --- macOS keychain support (MACOS_KEYCHAIN_PATCH) ------------------------
@@ -92,8 +99,12 @@ function readCredentials(filePath) {
 
 /**
  * Normalises the API response to the windows we display.
- * Deliberately tolerant: missing windows (e.g. weekly_scoped on Pro) are not an error,
- * and the various null fields with internal code names are ignored.
+ * Which windows exist depends on the plan (Ultra, for example, has no 5-hour
+ * window). Rather than hard-coding a plan table, we show what the API returns for
+ * this account: null windows are skipped, the various null fields with internal
+ * code names are ignored.
+ * Scoped weekly limits carry an is_active flag. Inactive ones stay out of the
+ * status bar but are listed in the tooltip.
  */
 function parseUsage(raw) {
   const windows = [];
@@ -104,25 +115,35 @@ function parseUsage(raw) {
       label,
       percent: Math.round(node.utilization),
       resetsAt: node.resets_at ? new Date(node.resets_at) : null,
+      active: true,
     });
   };
 
   push('5 hours', raw.five_hour);
   push('Week', raw.seven_day);
 
-  // Optional model-specific windows, only if actually present.
+  // Model-specific weekly windows, only if actually present.
   const limits = Array.isArray(raw.limits) ? raw.limits : [];
   for (const entry of limits) {
-    if (entry && entry.kind === 'weekly_scoped' && typeof entry.percent === 'number') {
-      windows.push({
-        label: 'Week (top models)',
-        percent: Math.round(entry.percent),
-        resetsAt: entry.resets_at ? new Date(entry.resets_at) : null,
-      });
-    }
+    if (!entry || entry.kind !== 'weekly_scoped' || typeof entry.percent !== 'number') continue;
+    const model = entry.scope && entry.scope.model && entry.scope.model.display_name;
+    windows.push({
+      label: model ? 'Week (' + model + ')' : 'Week (scoped)',
+      percent: Math.round(entry.percent),
+      resetsAt: entry.resets_at ? new Date(entry.resets_at) : null,
+      active: entry.is_active !== false,
+    });
   }
 
   return { windows, fetchedAt: new Date() };
+}
+
+/** "Ultra plan" -> "Ultra". Returns null if the profile has no usable label. */
+function parsePlan(raw) {
+  const org = raw && raw.organization;
+  const label = org && typeof org.plan_display_label === 'string' ? org.plan_display_label.trim() : '';
+  if (!label) return null;
+  return label.replace(/\s+plan$/i, '') || null;
 }
 
 function formatReset(date) {
@@ -162,6 +183,8 @@ module.exports = class ClaudeUsagePlugin extends Plugin {
     this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
     this.usage = null;
     this.error = null;
+    this.plan = null;
+    this.planCheckedAt = 0;
     // Backoff is persisted. Otherwise every Obsidian restart clears the hold
     // and a permanent error still adds up to hundreds of requests per day,
     // which is exactly the road to a 429.
@@ -302,6 +325,50 @@ module.exports = class ClaudeUsagePlugin extends Plugin {
       return;
     }
     this.render();
+
+    if (manual || Date.now() - this.planCheckedAt >= PROFILE_REFRESH_MS) {
+      await this.refreshPlan(creds.token);
+    }
+  }
+
+  /**
+   * Fetches the plan name. Failures are deliberately quiet: the plan label is
+   * cosmetic, so it must neither show an error nor trigger the usage backoff.
+   * The last known plan is kept and the next attempt waits PROFILE_REFRESH_MS.
+   */
+  async refreshPlan(token) {
+    this.planCheckedAt = Date.now();
+    let response;
+    try {
+      response = await requestUrl({
+        url: PROFILE_ENDPOINT,
+        method: 'GET',
+        headers: {
+          Authorization: 'Bearer ' + token,
+          'anthropic-beta': OAUTH_BETA_HEADER,
+          'Content-Type': 'application/json',
+          // The label is localised by Accept-Language (German Obsidian gets
+          // "Ultra-Tarif"). Force English so parsePlan can strip " plan" and the
+          // status bar matches the rest of the plugin's English UI.
+          'Accept-Language': 'en-US',
+        },
+        throw: false,
+      });
+    } catch (err) {
+      return;
+    }
+    if (response.status !== 200) return;
+
+    let plan;
+    try {
+      plan = parsePlan(response.json);
+    } catch (err) {
+      return;
+    }
+    if (plan && plan !== this.plan) {
+      this.plan = plan;
+      this.render();
+    }
   }
 
   /** Keeps hold and failure counter in data.json so a restart does not clear them. */
@@ -381,7 +448,16 @@ module.exports = class ClaudeUsagePlugin extends Plugin {
       return;
     }
 
-    for (const w of this.usage.windows) {
+    if (this.settings.showPlan && this.plan) {
+      this.statusEl.createSpan({ cls: 'claude-usage-plan', text: this.plan });
+    }
+
+    const visible = this.usage.windows.filter((w) => w.active);
+    if (visible.length === 0) {
+      this.statusEl.createSpan({ cls: 'claude-usage-pending', text: this.plan ? '–' : 'Claude –' });
+    }
+
+    for (const w of visible) {
       const level = this.levelFor(w.percent);
       const item = this.statusEl.createSpan({ cls: 'claude-usage-item' });
 
@@ -405,18 +481,19 @@ module.exports = class ClaudeUsagePlugin extends Plugin {
     }
 
     const levelWord = { normal: 'ok', warn: 'high', critical: 'critical' };
-    const tooltip = this.usage.windows
-      .map(
-        (w) =>
-          w.label +
-          ': ' +
-          w.percent +
-          '% (' +
-          levelWord[this.levelFor(w.percent)] +
-          '), reset ' +
-          formatReset(w.resetsAt)
-      )
-      .join('\n');
+    const lines = this.usage.windows.map(
+      (w) =>
+        w.label +
+        ': ' +
+        w.percent +
+        '% (' +
+        (w.active ? levelWord[this.levelFor(w.percent)] : 'not active') +
+        '), reset ' +
+        formatReset(w.resetsAt)
+    );
+    if (lines.length === 0) lines.push('No usage limits reported for this account.');
+    if (this.plan) lines.unshift('Plan: ' + this.plan);
+    const tooltip = lines.join('\n');
     const stale = this.error ? '\n\nLast error: ' + this.error : '';
     this.statusEl.setAttr(
       'aria-label',
@@ -427,8 +504,11 @@ module.exports = class ClaudeUsagePlugin extends Plugin {
   onStatusClick() {
     if (this.usage) {
       const lines = this.usage.windows.map(
-        (w) => w.label + ': ' + w.percent + '% – reset ' + formatReset(w.resetsAt)
+        (w) =>
+          w.label + ': ' + w.percent + '%' + (w.active ? '' : ' (not active)') + ' – reset ' + formatReset(w.resetsAt)
       );
+      if (lines.length === 0) lines.push('No usage limits reported for this account.');
+      if (this.plan) lines.unshift('Plan: ' + this.plan);
       lines.push('As of: ' + this.usage.fetchedAt.toLocaleTimeString());
       if (this.error) lines.push('Error: ' + this.error);
       new Notice(lines.join('\n'), 8000);
@@ -478,6 +558,17 @@ class ClaudeUsageSettingTab extends PluginSettingTab {
               await this.plugin.saveSettings();
             }
           })
+      );
+
+    new Setting(containerEl)
+      .setName('Show plan')
+      .setDesc('Shows the subscription plan (e.g. Pro, Max, Ultra) in front of the rings. Read from your Claude profile, refreshed every 6 hours.')
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.showPlan).onChange(async (value) => {
+          this.plugin.settings.showPlan = value;
+          await this.plugin.saveSettings();
+          this.plugin.render();
+        })
       );
 
     new Setting(containerEl)
