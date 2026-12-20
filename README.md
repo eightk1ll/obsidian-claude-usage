@@ -2,9 +2,11 @@
 
 > **Disclaimer:** This plugin is an independent community project and is not affiliated with, endorsed by or supported by Anthropic. It uses an undocumented endpoint of the Claude OAuth API that may change or stop working at any time without notice.
 
-Obsidian plugin that shows your Claude plan and subscription usage in the status bar. Which windows appear depends on your plan: the 5-hour window, the weekly window and model-specific weekly windows are shown only if the API reports them for your account (Ultra, for example, has no 5-hour window).
+Obsidian plugin that shows your Claude plan and subscription usage in the status bar, with optional support for Gemini / Antigravity usage via the local `agy` CLI. Which Claude windows appear depends on your plan: the 5-hour window, the weekly window and model-specific weekly windows are shown only if the API reports them for your account (Ultra, for example, has no 5-hour window).
 
 The plugin reads the OAuth token from the Claude Code credentials file (or the login keychain on macOS) and uses it to query the usage endpoint and, every 6 hours, the profile endpoint for the plan name. It never writes the token and never refreshes it itself.
+
+When Gemini support is enabled in settings, the plugin shows both clients side by side separated by `|` (`Claude … | Gemini …`), each with its own tooltip, click refresh and backoff. It runs `agy usage --json` asynchronously, converts the reported remaining fractions into used percentages (matching the Claude rings and thresholds), and displays the Gemini 5-hour and weekly windows. Third-party model pools reported by Antigravity (e.g. "Claude and GPT models") are shown in the tooltip and click notice rather than the status bar.
 
 ## Display
 
@@ -24,6 +26,7 @@ Hovering the status bar item shows the plan and all windows, including inactive 
 - Claude Code installed and signed in via `/login`. The token needs the `user:profile` scope. A token from `claude setup-token` is not sufficient.
 - Linux and Windows: credentials file at `~/.claude/.credentials.json` (path configurable in settings)
 - macOS: Claude Code stores the credentials in the login keychain (service `Claude Code-credentials`). The plugin reads them via `/usr/bin/security`; the file is only a fallback. If macOS asks for keychain access, choose "Always Allow".
+- Optional Gemini support: Antigravity CLI (`agy`) installed and signed in (`agy login`). Disabled by default.
 
 ## Installation
 
@@ -44,6 +47,8 @@ Via BRAT: add `eightk1ll/obsidian-claude-usage` as a beta plugin.
 | Critical threshold | 90 % | Ring switches to error colour plus glyph |
 | Show plan | on | Plan name in front of the rings |
 | Show time until reset | on | Countdown next to the percentage |
+| Show Gemini usage | off | Shows Gemini / Antigravity usage next to Claude (separated by `\|`) via `agy usage --json` |
+| Antigravity CLI path (`agy`) | auto | Optional override for the `agy` binary path (auto-detects `~/.local/bin/agy`, `/usr/local/bin/agy`, `/opt/homebrew/bin/agy`, or `PATH`) |
 
 The command `Refresh usage now` in the command palette triggers a manual fetch.
 
@@ -60,7 +65,7 @@ An expired token is detected before the request is sent and shown as a hint. The
 Obsidian's automated review flags three behaviours. All of them are needed for the plugin to work:
 
 - **Filesystem access (`fs`)**: reads `~/.claude/.credentials.json` on Linux and Windows. Nothing is written.
-- **Shell execution (`child_process`)**: on macOS only, runs `/usr/bin/security find-generic-password -s "Claude Code-credentials" -w` to read the token from the login keychain. No other command is executed, and only on `darwin`.
+- **Shell execution (`child_process`)**: on macOS, runs `/usr/bin/security find-generic-password -s "Claude Code-credentials" -w` to read the token from the login keychain. When optional Gemini support is enabled, runs `agy usage --json` asynchronously to read local Antigravity quota data. No other commands are executed.
 - **Network**: one request to `api.anthropic.com/api/oauth/usage` per poll interval.
 
 ## Privacy

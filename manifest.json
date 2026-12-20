@@ -1,9 +1,9 @@
 {
   "id": "claude-usage",
   "name": "Claude Usage",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "minAppVersion": "1.13.0",
-  "description": "Shows your Claude plan and subscription usage limits in the status bar.",
+  "description": "Shows your Claude plan and subscription usage limits in the status bar, with optional Gemini (Antigravity) support.",
   "author": "Alex Herrmann",
   "authorUrl": "https://github.com/eightk1ll",
   "isDesktopOnly": true

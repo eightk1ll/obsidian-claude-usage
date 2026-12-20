@@ -1,5 +1,18 @@
 .claude-usage-status {
+  display: inline-flex;
+  align-items: center;
+}
+
+.claude-usage-client {
+  display: inline-flex;
+  align-items: center;
   cursor: pointer;
+}
+
+.claude-usage-sep {
+  color: var(--text-faint);
+  margin: 0 10px;
+  user-select: none;
 }
 
 .claude-usage-pending {

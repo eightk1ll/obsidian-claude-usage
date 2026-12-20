@@ -4,7 +4,7 @@ const { Plugin, Notice, PluginSettingTab, Setting, requestUrl } = require('obsid
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { execFileSync } = require('child_process');
+const { execFile, execFileSync } = require('child_process');
 
 const USAGE_ENDPOINT = 'https://api.anthropic.com/api/oauth/usage';
 const PROFILE_ENDPOINT = 'https://api.anthropic.com/api/oauth/profile';
@@ -18,6 +18,9 @@ const EXPIRY_SKEW_MS = 60 * 1000;
 // the last /login and still says "max" after an upgrade to Ultra.
 const PROFILE_REFRESH_MS = 6 * 60 * 60 * 1000;
 
+// Timeout for the optional local Antigravity CLI (`agy usage --json`).
+const AGY_TIMEOUT_MS = 15 * 1000;
+
 // Backoff steps in minutes. An error that does not resolve on its own
 // (expired token, 429) must not turn into a constant drumbeat against the API.
 const BACKOFF_MINUTES = [15, 30, 60, 120, 240];
@@ -29,6 +32,8 @@ const DEFAULT_SETTINGS = {
   critThreshold: 90,
   showReset: true,
   showPlan: true,
+  enableGemini: false,
+  agyPath: '',
 };
 
 // --- macOS keychain support (MACOS_KEYCHAIN_PATCH) ------------------------
@@ -146,6 +151,175 @@ function parsePlan(raw) {
   return label.replace(/\s+plan$/i, '') || null;
 }
 
+// --- Optional Gemini / Antigravity support (`agy usage --json`) -----------
+const GEMINI_WINDOW_ORDER = { '5h': 0, weekly: 1 };
+
+function resolveAgyBinary(configuredPath) {
+  if (configuredPath) {
+    if (configuredPath === '~' || configuredPath.startsWith('~/')) {
+      return path.join(os.homedir(), configuredPath.slice(1));
+    }
+    return configuredPath;
+  }
+
+  const home = os.homedir();
+  const candidates =
+    process.platform === 'win32'
+      ? [path.join(home, '.local', 'bin', 'agy.exe')]
+      : [
+          path.join(home, '.local', 'bin', 'agy'),
+          '/usr/local/bin/agy',
+          '/opt/homebrew/bin/agy',
+        ];
+
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) return candidate;
+    } catch (err) {
+      // Ignore stat errors and fall through to the next candidate.
+    }
+  }
+  return 'agy';
+}
+
+function runAgyUsage(configuredPath) {
+  const binary = resolveAgyBinary(configuredPath);
+  return new Promise((resolve, reject) => {
+    execFile(
+      binary,
+      ['usage', '--json'],
+      {
+        encoding: 'utf8',
+        timeout: AGY_TIMEOUT_MS,
+        maxBuffer: 1024 * 1024,
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          if (err.code === 'ENOENT') {
+            reject(new Error('Antigravity CLI not found (' + binary + '). Set the agy path in settings.'));
+            return;
+          }
+          if (err.killed || err.signal === 'SIGTERM') {
+            reject(new Error('agy usage timed out after ' + Math.round(AGY_TIMEOUT_MS / 1000) + 's.'));
+            return;
+          }
+          try {
+            const parsedErr = JSON.parse(stdout || '');
+            const msg =
+              (parsedErr && parsedErr.error && (parsedErr.error.message || parsedErr.error)) ||
+              (parsedErr && parsedErr.response);
+            if (msg) {
+              reject(new Error(String(msg)));
+              return;
+            }
+          } catch (ignore) {
+            // Fall back to stderr/stdout text.
+          }
+          const detail = (stderr || stdout || err.message || '').trim();
+          reject(new Error(detail ? 'agy usage failed: ' + detail.split('\n')[0] : 'agy usage failed.'));
+          return;
+        }
+
+        let parsed;
+        try {
+          parsed = JSON.parse(stdout);
+        } catch (parseErr) {
+          reject(new Error('Could not parse agy usage JSON output.'));
+          return;
+        }
+        resolve(parsed);
+      }
+    );
+  });
+}
+
+function geminiBucketLabel(bucket) {
+  if (bucket.window === '5h') return '5 hours';
+  if (bucket.window === 'weekly') return 'Week';
+  if (typeof bucket.name === 'string' && bucket.name.trim()) {
+    return bucket.name.replace(/\s+Limit\s+Remaining$/i, '').trim();
+  }
+  return bucket.window || bucket.id || 'Quota';
+}
+
+/**
+ * Normalises `agy usage --json` into the same used-percent model as Claude.
+ * `agy` reports `remaining_fraction` (1.0 = untouched, 0.0 = exhausted); we
+ * convert to used percentage so rings and thresholds work identically for both.
+ * Only the primary Gemini Models group appears in the status bar; third-party
+ * model pools (e.g. "Claude and GPT models") stay in the tooltip and notice.
+ */
+function parseGeminiUsage(raw) {
+  if (!raw || typeof raw !== 'object') {
+    throw new Error('Unexpected agy usage response.');
+  }
+  if (raw.status && raw.status !== 'SUCCESS') {
+    const msg = (raw.error && (raw.error.message || raw.error)) || raw.response || 'status ' + raw.status;
+    throw new Error(String(msg));
+  }
+
+  const data = raw.command && raw.command.data;
+  const rawGroups = data && Array.isArray(data.groups) ? data.groups : [];
+
+  const groups = rawGroups.map((group) => {
+    const rawBuckets = Array.isArray(group.buckets) ? group.buckets : [];
+    const windows = [];
+
+    for (const bucket of rawBuckets) {
+      if (!bucket || typeof bucket.remaining_fraction !== 'number' || !Number.isFinite(bucket.remaining_fraction)) {
+        continue;
+      }
+      const remaining = Math.max(0, Math.min(1, bucket.remaining_fraction));
+      const percent = Math.round((1 - remaining) * 100);
+      const resetsAt = bucket.reset_time ? new Date(bucket.reset_time) : null;
+      const validReset = resetsAt && !Number.isNaN(resetsAt.getTime()) ? resetsAt : null;
+
+      windows.push({
+        id: bucket.id || '',
+        window: bucket.window || '',
+        label: geminiBucketLabel(bucket),
+        percent,
+        resetsAt: validReset,
+        active: true,
+      });
+    }
+
+    // Show short window (5h) before long window (weekly), matching Claude's order.
+    windows.sort((a, b) => {
+      const oa = Object.prototype.hasOwnProperty.call(GEMINI_WINDOW_ORDER, a.window)
+        ? GEMINI_WINDOW_ORDER[a.window]
+        : 99;
+      const ob = Object.prototype.hasOwnProperty.call(GEMINI_WINDOW_ORDER, b.window)
+        ? GEMINI_WINDOW_ORDER[b.window]
+        : 99;
+      return oa - ob;
+    });
+
+    const isGeminiGroup =
+      /^gemini/i.test(group.name || '') ||
+      windows.some((w) => /^gemini-/i.test(w.id));
+
+    return {
+      name: group.name || 'Gemini',
+      primary: isGeminiGroup,
+      windows,
+    };
+  });
+
+  // Fallback if Antigravity renames the primary group.
+  if (groups.length > 0 && !groups.some((g) => g.primary)) {
+    groups[0].primary = true;
+  }
+
+  const summary =
+    (data && typeof data.description === 'string' && data.description.trim()) ||
+    (typeof raw.response === 'string' && raw.response.trim()) ||
+    null;
+
+  return { groups, summary, fetchedAt: new Date() };
+}
+// -------------------------------------------------------------------------
+
 function formatReset(date) {
   if (!date) return 'unknown';
   const diffMs = date.getTime() - Date.now();
@@ -180,6 +354,7 @@ function formatResetShort(date) {
 
 module.exports = class ClaudeUsagePlugin extends Plugin {
   async onload() {
+    this.unloaded = false;
     this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
     this.usage = null;
     this.error = null;
@@ -192,31 +367,94 @@ module.exports = class ClaudeUsagePlugin extends Plugin {
     this.blockedUntil = typeof state.blockedUntil === 'number' ? state.blockedUntil : 0;
     this.failures = typeof state.failures === 'number' ? state.failures : 0;
 
+    // Independent state and backoff for optional Gemini / Antigravity usage.
+    this.geminiUsage = null;
+    this.geminiError = null;
+    this.geminiSepEl = null;
+    this.geminiEl = null;
+    this.geminiInFlight = false;
+    const geminiState = this.settings.geminiBackoff || {};
+    this.geminiBlockedUntil = typeof geminiState.blockedUntil === 'number' ? geminiState.blockedUntil : 0;
+    this.geminiFailures = typeof geminiState.failures === 'number' ? geminiState.failures : 0;
+
     this.statusEl = this.addStatusBarItem();
-    this.statusEl.addClass('mod-clickable');
     this.statusEl.addClass('claude-usage-status');
-    this.registerDomEvent(this.statusEl, 'click', () => this.onStatusClick());
+
+    this.claudeEl = this.statusEl.createSpan({ cls: 'claude-usage-client' });
+    this.registerDomEvent(this.claudeEl, 'click', () => this.onStatusClick());
 
     this.addSettingTab(new ClaudeUsageSettingTab(this.app, this));
     this.addCommand({
       id: 'refresh',
       name: 'Refresh usage now',
-      callback: () => this.refresh(true),
+      callback: () => {
+        this.refresh(true);
+        if (this.settings.enableGemini) this.refreshGemini(true);
+      },
     });
 
     this.render();
     this.refresh(false);
 
+    if (this.settings.enableGemini) {
+      this.syncGeminiStatusBar();
+    }
+
     const intervalMs = Math.max(1, this.settings.pollMinutes) * 60 * 1000;
-    this.registerInterval(window.setInterval(() => this.refresh(false), intervalMs));
+    this.registerInterval(
+      window.setInterval(() => {
+        this.refresh(false);
+        if (this.settings.enableGemini) this.refreshGemini(false);
+      }, intervalMs)
+    );
 
     // Redraw the countdown separately so it does not freeze until the next poll.
     // Purely local, no network traffic.
     this.registerInterval(
       window.setInterval(() => {
         if (this.usage) this.render();
+        if (this.settings.enableGemini && this.geminiUsage) this.renderGemini();
       }, 30 * 1000)
     );
+  }
+
+  onunload() {
+    this.unloaded = true;
+  }
+
+  /** Creates or removes the Gemini client block and separator when toggled in settings. */
+  syncGeminiStatusBar() {
+    if (!this.settings.enableGemini) {
+      if (this.geminiSepEl) {
+        this.geminiSepEl.remove();
+        this.geminiSepEl = null;
+      }
+      if (this.geminiEl) {
+        this.geminiEl.remove();
+        this.geminiEl = null;
+      }
+      this.render();
+      return;
+    }
+
+    if (!this.geminiSepEl) {
+      this.geminiSepEl = this.statusEl.createSpan({ cls: 'claude-usage-sep', text: '|' });
+      this.geminiSepEl.setAttr('aria-hidden', 'true');
+    }
+    if (!this.geminiEl) {
+      this.geminiEl = this.statusEl.createSpan({ cls: 'claude-usage-client' });
+      this.registerDomEvent(this.geminiEl, 'click', () => this.onGeminiStatusClick());
+    }
+    this.render();
+    this.renderGemini();
+    if (!this.geminiUsage) {
+      this.refreshGemini(false);
+    }
+  }
+
+  renderAll() {
+    this.render();
+    if (this.settings.enableGemini) this.renderGemini();
   }
 
   /**
@@ -379,6 +617,71 @@ module.exports = class ClaudeUsagePlugin extends Plugin {
     this.saveSettings();
   }
 
+  failGemini(message) {
+    const step = BACKOFF_MINUTES[Math.min(this.geminiFailures, BACKOFF_MINUTES.length - 1)];
+    this.geminiFailures += 1;
+    this.geminiBlockedUntil = Date.now() + step * 60 * 1000;
+    this.persistGeminiBackoff();
+
+    this.geminiError = message + ' On hold until ' + new Date(this.geminiBlockedUntil).toLocaleTimeString() + '.';
+    this.renderGemini();
+  }
+
+  persistGeminiBackoff() {
+    const prev = this.settings.geminiBackoff || {};
+    if (prev.blockedUntil === this.geminiBlockedUntil && prev.failures === this.geminiFailures) return;
+    this.settings.geminiBackoff = {
+      blockedUntil: this.geminiBlockedUntil,
+      failures: this.geminiFailures,
+    };
+    this.saveSettings();
+  }
+
+  async refreshGemini(manual) {
+    if (!this.settings.enableGemini || this.unloaded) return;
+
+    if (Date.now() < this.geminiBlockedUntil) {
+      if (manual) {
+        new Notice(
+          (this.geminiError || 'Gemini usage on hold.') +
+            '\nNext attempt from ' +
+            new Date(this.geminiBlockedUntil).toLocaleTimeString(),
+          8000
+        );
+      }
+      return;
+    }
+
+    if (this.geminiInFlight) return;
+    this.geminiInFlight = true;
+
+    let raw;
+    try {
+      raw = await runAgyUsage(this.settings.agyPath);
+    } catch (err) {
+      this.geminiInFlight = false;
+      if (this.unloaded) return;
+      this.failGemini(err && err.message ? err.message : String(err));
+      return;
+    }
+
+    this.geminiInFlight = false;
+    if (this.unloaded) return;
+
+    try {
+      this.geminiUsage = parseGeminiUsage(raw);
+      this.geminiError = null;
+      this.geminiBlockedUntil = 0;
+      this.geminiFailures = 0;
+      this.persistGeminiBackoff();
+    } catch (err) {
+      this.failGemini('Could not parse Gemini usage: ' + (err && err.message ? err.message : String(err)));
+      return;
+    }
+
+    this.renderGemini();
+  }
+
   levelFor(percent) {
     if (percent >= this.settings.critThreshold) return 'critical';
     if (percent >= this.settings.warnThreshold) return 'warn';
@@ -438,28 +741,10 @@ module.exports = class ClaudeUsagePlugin extends Plugin {
     return svg;
   }
 
-  render() {
-    if (!this.statusEl) return;
-    this.statusEl.empty();
-
-    if (!this.usage) {
-      this.statusEl.createSpan({ cls: 'claude-usage-pending', text: this.error ? 'Claude ?' : 'Claude …' });
-      this.statusEl.setAttr('aria-label', this.error || 'Loading usage');
-      return;
-    }
-
-    if (this.settings.showPlan && this.plan) {
-      this.statusEl.createSpan({ cls: 'claude-usage-plan', text: this.plan });
-    }
-
-    const visible = this.usage.windows.filter((w) => w.active);
-    if (visible.length === 0) {
-      this.statusEl.createSpan({ cls: 'claude-usage-pending', text: this.plan ? '–' : 'Claude –' });
-    }
-
-    for (const w of visible) {
+  appendWindowItems(containerEl, windows) {
+    for (const w of windows) {
       const level = this.levelFor(w.percent);
-      const item = this.statusEl.createSpan({ cls: 'claude-usage-item' });
+      const item = containerEl.createSpan({ cls: 'claude-usage-item' });
 
       // Critical gets a glyph so the state does not depend on colour alone.
       if (level === 'critical') {
@@ -479,6 +764,33 @@ module.exports = class ClaudeUsagePlugin extends Plugin {
         item.createSpan({ cls: 'claude-usage-reset', text: reset });
       }
     }
+  }
+
+  render() {
+    if (!this.claudeEl) return;
+    this.claudeEl.empty();
+
+    if (!this.usage) {
+      this.claudeEl.createSpan({ cls: 'claude-usage-pending', text: this.error ? 'Claude ?' : 'Claude …' });
+      this.claudeEl.setAttr('aria-label', this.error || 'Loading usage');
+      return;
+    }
+
+    const planText = this.settings.showPlan && this.plan ? this.plan : null;
+    const prefix = this.settings.enableGemini
+      ? planText ? 'Claude ' + planText : 'Claude'
+      : planText;
+
+    if (prefix) {
+      this.claudeEl.createSpan({ cls: 'claude-usage-plan', text: prefix });
+    }
+
+    const visible = this.usage.windows.filter((w) => w.active);
+    if (visible.length === 0) {
+      this.claudeEl.createSpan({ cls: 'claude-usage-pending', text: prefix ? '–' : 'Claude –' });
+    }
+
+    this.appendWindowItems(this.claudeEl, visible);
 
     const levelWord = { normal: 'ok', warn: 'high', critical: 'critical' };
     const lines = this.usage.windows.map(
@@ -495,9 +807,73 @@ module.exports = class ClaudeUsagePlugin extends Plugin {
     if (this.plan) lines.unshift('Plan: ' + this.plan);
     const tooltip = lines.join('\n');
     const stale = this.error ? '\n\nLast error: ' + this.error : '';
-    this.statusEl.setAttr(
+    this.claudeEl.setAttr(
       'aria-label',
       tooltip + '\n\nAs of: ' + this.usage.fetchedAt.toLocaleTimeString() + stale
+    );
+  }
+
+  formatGeminiDetails(includeSeverity) {
+    const levelWord = { normal: 'ok', warn: 'high', critical: 'critical' };
+    const blocks = [];
+
+    for (const group of this.geminiUsage.groups) {
+      if (group.windows.length === 0) continue;
+      const lines = [group.name];
+      for (const w of group.windows) {
+        let line = w.label + ': ' + w.percent + '%';
+        if (includeSeverity) {
+          line += ' (' + levelWord[this.levelFor(w.percent)] + ')';
+        }
+        if (w.resetsAt) {
+          line += (includeSeverity ? ', reset ' : ' – reset ') + formatReset(w.resetsAt);
+        }
+        lines.push(line);
+      }
+      blocks.push(lines.join('\n'));
+    }
+
+    if (blocks.length === 0) {
+      blocks.push(this.geminiUsage.summary || 'No Gemini usage limits reported for this account.');
+    }
+    return blocks.join('\n\n');
+  }
+
+  renderGemini() {
+    if (!this.geminiEl) return;
+    this.geminiEl.empty();
+
+    if (!this.geminiUsage) {
+      this.geminiEl.createSpan({
+        cls: 'claude-usage-pending',
+        text: this.geminiError ? 'Gemini ?' : 'Gemini …',
+      });
+      this.geminiEl.setAttr('aria-label', this.geminiError || 'Loading Gemini usage');
+      return;
+    }
+
+    this.geminiEl.createSpan({ cls: 'claude-usage-plan', text: 'Gemini' });
+
+    const primaryWindows = [];
+    for (const group of this.geminiUsage.groups) {
+      if (group.primary) {
+        for (const w of group.windows) {
+          if (w.active) primaryWindows.push(w);
+        }
+      }
+    }
+
+    if (primaryWindows.length === 0) {
+      this.geminiEl.createSpan({ cls: 'claude-usage-pending', text: '–' });
+    } else {
+      this.appendWindowItems(this.geminiEl, primaryWindows);
+    }
+
+    const tooltip = this.formatGeminiDetails(true);
+    const stale = this.geminiError ? '\n\nLast error: ' + this.geminiError : '';
+    this.geminiEl.setAttr(
+      'aria-label',
+      tooltip + '\n\nAs of: ' + this.geminiUsage.fetchedAt.toLocaleTimeString() + stale
     );
   }
 
@@ -516,6 +892,17 @@ module.exports = class ClaudeUsagePlugin extends Plugin {
       new Notice(this.error, 10000);
     }
     this.refresh(true);
+  }
+
+  onGeminiStatusClick() {
+    if (this.geminiUsage) {
+      const lines = [this.formatGeminiDetails(false), 'As of: ' + this.geminiUsage.fetchedAt.toLocaleTimeString()];
+      if (this.geminiError) lines.push('Error: ' + this.geminiError);
+      new Notice(lines.join('\n\n'), 8000);
+    } else if (this.geminiError) {
+      new Notice(this.geminiError, 10000);
+    }
+    this.refreshGemini(true);
   }
 
   async saveSettings() {
@@ -578,7 +965,7 @@ class ClaudeUsageSettingTab extends PluginSettingTab {
         toggle.setValue(this.plugin.settings.showReset).onChange(async (value) => {
           this.plugin.settings.showReset = value;
           await this.plugin.saveSettings();
-          this.plugin.render();
+          this.plugin.renderAll();
         })
       );
 
@@ -590,6 +977,7 @@ class ClaudeUsageSettingTab extends PluginSettingTab {
           if (Number.isFinite(n)) {
             this.plugin.settings.warnThreshold = n;
             await this.plugin.saveSettings();
+            this.plugin.renderAll();
           }
         })
       );
@@ -602,8 +990,35 @@ class ClaudeUsageSettingTab extends PluginSettingTab {
           if (Number.isFinite(n)) {
             this.plugin.settings.critThreshold = n;
             await this.plugin.saveSettings();
+            this.plugin.renderAll();
           }
         })
+      );
+
+    new Setting(containerEl).setName('Gemini (Antigravity)').setHeading();
+
+    new Setting(containerEl)
+      .setName('Show Gemini usage')
+      .setDesc('Optional. Reads quota via the local Antigravity CLI ("agy usage --json") and shows Gemini 5-hour and weekly usage next to Claude in the status bar. Third-party model pools are shown in the tooltip.')
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.enableGemini).onChange(async (value) => {
+          this.plugin.settings.enableGemini = value;
+          await this.plugin.saveSettings();
+          this.plugin.syncGeminiStatusBar();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName('Antigravity CLI path (agy)')
+      .setDesc('Leave blank to auto-detect agy (~/.local/bin/agy, /usr/local/bin/agy, /opt/homebrew/bin/agy, or PATH).')
+      .addText((text) =>
+        text
+          .setPlaceholder('Auto')
+          .setValue(this.plugin.settings.agyPath)
+          .onChange(async (value) => {
+            this.plugin.settings.agyPath = value.trim();
+            await this.plugin.saveSettings();
+          })
       );
   }
 }
